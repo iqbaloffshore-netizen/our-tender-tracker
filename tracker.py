@@ -1,88 +1,117 @@
 import requests
-from duckduckgo_search import DDGS
+from bs4 import BeautifulSoup
 import os
 import datetime
 import logging
+import time
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-SEARCH_QUERIES = {
-    "🏛️ Govt Steel/Industrial": [
-        "site:eprocure.gov.in steel structure OR fabrication OR industrial supply tender active",
-        "site:gem.gov.in steel plates OR pipes OR structural steel tender",
-        "RDSS steel tower OR substation structure tender eprocure"
-    ],
-    "🏭 Pvt Awards & Contracts": [
-        "Reliance OR Tata Steel OR JSW awarded steel contract india",
-        "L&T OR Adani Ports steel structure contract awarded",
-        "IOCL OR BPCL OR Nayara refinery maintenance tender awarded"
-    ],
-    "🚉 Railway & Bridges": [
-        "IRCON OR RITES steel bridge OR girder tender awarded",
-        "railway station redevelopment steel structure tender india"
-    ]
+# Wootz Solutions ke liye targeted keywords
+KEYWORDS = [
+    "steel", "structural", "fabrication", "industrial", "pipe", "plate",
+    "girder", "bridge", "railway", "refinery", "RDSS", "substation",
+    "tower", "electrical", "mechanical", "maintenance"
+]
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.5",
 }
 
-def send_telegram_message(message: str) -> bool:
+def send_telegram(msg: str):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         logging.error("Telegram credentials missing")
-        return False
-    
+        return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"}
-    
     try:
-        resp = requests.post(url, json=payload, timeout=10)
-        resp.raise_for_status()
-        return True
+        requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "HTML"}, timeout=10)
     except Exception as e:
         logging.error(f"Telegram error: {e}")
-        return False
 
-def search_tenders(query: str, max_results: int = 3) -> list:
-    try:
-        with DDGS() as ddgs:
-            return list(ddgs.text(query, max_results=max_results, timelimit='w'))
-    except Exception as e:
-        logging.error(f"Search failed for '{query}': {e}")
-        return []
+def scrape_gem_bids():
+    """Direct scraping of bidplus.gem.gov.in - India's official tender portal"""
+    all_bids = []
+    
+    # First 3 pages of active bids (covers last 24-48 hours)
+    for page in range(1, 4):
+        url = f"https://bidplus.gem.gov.in/bidlists?bidlists&page_no={page}"
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=15)
+            if resp.status_code != 200:
+                logging.warning(f"GeM page {page} returned {resp.status_code}")
+                continue
+            
+            soup = BeautifulSoup(resp.text, 'html.parser')
+            
+            # Find all bid items
+            bid_items = soup.find_all('div', class_='bid_no')
+            
+            for item in bid_items:
+                # Extract bid number
+                bid_no = item.get_text(strip=True)
+                
+                # Find parent container for more details
+                parent = item.parent
+                
+                # Extract title
+                title_elem = parent.find('p', class_='bid_name')
+                title = title_elem.get_text(strip=True) if title_elem else "No title"
+                
+                # Extract organization
+                org_elem = parent.find('p', class_='org_name')
+                org = org_elem.get_text(strip=True) if org_elem else "Unknown"
+                
+                # Extract end date
+                date_elem = parent.find('p', class_='bid_end_date')
+                end_date = date_elem.get_text(strip=True) if date_elem else "N/A"
+                
+                # Check if matches our keywords
+                text_to_check = f"{title} {org}".lower()
+                if any(kw.lower() in text_to_check for kw in KEYWORDS):
+                    all_bids.append({
+                        "bid_no": bid_no,
+                        "title": title,
+                        "org": org,
+                        "end_date": end_date,
+                        "url": f"https://bidplus.gem.gov.in/bidding/bid/getBidResultView/{bid_no.split('/')[-1]}" if '/' in bid_no else "#"
+                    })
+            
+            time.sleep(2)  # Be polite to the server
+            
+        except Exception as e:
+            logging.error(f"Error scraping GeM page {page}: {e}")
+            continue
+    
+    return all_bids
 
 def main():
-    logging.info("Wootz Tender Tracker started...")
-    date_str = datetime.datetime.now().strftime("%d %B %Y")
-    msg = f"*📊 Wootz Solutions - Night Scan ({date_str})*\n\n"
+    logging.info("Wootz Tender Tracker - GeM Direct Scraper started...")
+    date_str = datetime.datetime.now().strftime("%d %B %Y, %I:%M %p")
     
-    seen_urls = set()
-    total = 0
+    msg = f"<b>🏗️ Wootz Solutions - Tender Alert</b>\n"
+    msg += f"📅 {date_str}\n\n"
     
-    # Safe loop: agar ek query fail ho, toh agla continue hoga
-    for category, queries in SEARCH_QUERIES.items():
-        cat_alerts = []
-        for q in queries:
-            results = search_tenders(q, max_results=2)
-            for r in results:
-                url = r.get('href', '')
-                if url and url not in seen_urls:
-                    seen_urls.add(url)
-                    cat_alerts.append(r)
-        
-        if cat_alerts:
-            msg += f"*{category}*\n"
-            for i, r in enumerate(cat_alerts[:4], 1):
-                msg += f"{i}. *{r['title']}*\n   🔗 {r['href']}\n\n"
-            total += len(cat_alerts)
+    bids = scrape_gem_bids()
     
-    # Hamesha status message bhejo, chahe tender mile ya na mile
-    if total > 0:
-        msg += f"_✅ {total} unique tenders found_"
+    if bids:
+        msg += f"<b>✅ Found {len(bids)} relevant tenders:</b>\n\n"
+        for i, bid in enumerate(bids[:10], 1):  # Top 10 only
+            msg += f"<b>{i}. {bid['bid_no']}</b>\n"
+            msg += f"📌 {bid['title']}\n"
+            msg += f"🏢 {bid['org']}\n"
+            msg += f"⏰ End: {bid['end_date']}\n"
+            msg += f"🔗 View: https://bidplus.gem.gov.in/bidlists\n\n"
     else:
-        msg += "_ℹ️ No new relevant tenders found tonight._"
+        msg += "ℹ️ No matching tenders found in last 48 hours.\n"
+        msg += "Keywords checked: steel, structural, fabrication, industrial, pipe, plate, girder, bridge, railway, refinery, RDSS, substation, tower, electrical, mechanical, maintenance"
     
-    send_telegram_message(msg)
-    logging.info(f"Scan complete. Found {total} tenders.")
+    send_telegram(msg)
+    logging.info(f"Scan complete. Found {len(bids)} matching tenders.")
 
 if __name__ == "__main__":
     main()
